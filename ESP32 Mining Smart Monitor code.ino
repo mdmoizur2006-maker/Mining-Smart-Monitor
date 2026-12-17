@@ -7,21 +7,24 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <Firebase_ESP_Client.h>
+#include <vector>
+#include <algorithm>
 
+#define ENABLE_HISTORY 1   // 0 = history off (test), 1 = history on
 // =====================================================
 // WI-FI + FIREBASE
 // =====================================================
 // Wi-Fi name and password are NOT hardcoded.
 // They are entered from the ESP32 setup web page.
 
-#define FIREBASE_API_KEY     ""
-#define FIREBASE_DATABASE_URL ""
-
-#define FIREBASE_USER_EMAIL    ""
-#define FIREBASE_USER_PASSWORD ""
+#define FIREBASE_API_KEY     "AIzaSyA2idM_KJxjjxXuHYNDHAZDyAvIkWRg2t4"  // Paste your Firebase Web API key here
+#define FIREBASE_DATABASE_URL "https://mining-smart-monitor-default-rtdb.asia-southeast1.firebasedatabase.app"
+#define FIREBASE_USER_EMAIL    "esp32@miningsmartmonitor.com"
+#define FIREBASE_USER_PASSWORD "MiningESP32@2026!"  // Paste the password for this Firebase Auth user here
 
 FirebaseData fbdo;
 FirebaseData fbCommand;
+FirebaseData fbHistory;
 FirebaseAuth auth;
 FirebaseConfig config;
 
@@ -29,13 +32,22 @@ bool firebaseStarted = false;
 bool firebaseServerOnline = false;
 
 unsigned long lastFirebaseUpload = 0;
-unsigned long lastFirebaseRestart = 0;
+unsigned long lastFirebaseSuccess = 0;
+unsigned long dotOnUntil = 0;   // status dot is ON until this time (data-update flash)
 
 const unsigned long FIREBASE_UPLOAD_INTERVAL = 5000;
-const unsigned long FIREBASE_RESTART_INTERVAL = 30000;
+const unsigned long FIREBASE_RETRY_INTERVAL  = 2000;
+
+// Firebase history FIFO: keep the newest 60 readings.
+const size_t HISTORY_MAX_RECORDS = 60;
+const unsigned long HISTORY_FIRST_CLEANUP_DELAY = 300000UL;
+bool historySessionActive = false;
+bool historyFirstCleanupDone = false;
+unsigned long historySessionStartMillis = 0;
+size_t historyRecordCount = 0;
 
 int firebaseFailCount = 0;
-const int FIREBASE_MAX_FAILURES = 5;
+const int FIREBASE_OFFLINE_AFTER = 3;
 // =====================================================
 // FIREBASE REMOTE COMMAND
 // =====================================================
@@ -73,6 +85,7 @@ const char *SETUP_AP_PASSWORD = "12345678";
 #define DHT_PIN       4
 #define MQ6_PIN       34
 #define LED_PIN       2
+#define NORMAL_PIN    5   // ON normally, OFF while any warning is active
 
 #define OK_BUTTON     18
 #define CHANGE_BUTTON 19
@@ -127,7 +140,7 @@ float humidity = 0;
 int gasValue = 0;
 
 // MQ6 warning threshold
-const int GAS_WARNING = 800;
+int GAS_WARNING = 800;   // changes with the mode
 
 // Current ADXL values
 float accelX = 0;
@@ -141,6 +154,45 @@ float baseZ = 0;
 
 // ADXL warning percentage
 const float ADXL_CHANGE_PERCENT = 0.10;
+// Landslide false-alarm protection
+unsigned long adxlIgnoreUntil = 0;
+const unsigned long ADXL_IGNORE_AFTER_BUTTON = 4000;  // ignore movement while a button is pressed + 4 s after
+int adxlChangeCount = 0;
+const int ADXL_CONFIRM_READINGS = 2;                  // movement must last 2 readings (about 2 s)
+bool longPressHandled = false;
+// =====================================================
+// OPERATING MODE
+// =====================================================
+
+#define MODE_PROTOTYPE 1
+#define MODE_PRODUCT   2
+
+int currentMode = MODE_PROTOTYPE;
+Preferences modePrefs;
+
+// Firebase /sensors/command codes
+const int CMD_STOP_WARNING    = 2;
+const int CMD_MODE_PROTOTYPE  = 786;
+const int CMD_MODE_PRODUCT    = 404;
+const int CMD_PRODUCT_WARNING = 196;   // written by the ESP32 while a warning is active in product mode
+
+// Prototype mode = the original settings
+const int   GAS_WARNING_PROTOTYPE = 800;
+const float ADXL_LIMIT_PROTOTYPE  = 0.15f;
+
+// Product mode = very sensitive (tune these two numbers)
+const int   GAS_WARNING_PRODUCT   = 200;
+const float ADXL_LIMIT_PRODUCT    = 0.07f;
+const float ADXL_LIMIT_PRODUCT_GAS = 0.12f;   // used while a gas warning is active (product mode)
+const unsigned long GAS_WARMUP_PRODUCT = 60000;   // ignore gas for 60 s after power-on (MQ6 heats up)
+
+float adxlLimit = ADXL_LIMIT_PROTOTYPE;  
+// Product mode: command 196 is written only if the GAS returns below the
+// safe limit within 1 minute of the warning starting
+const unsigned long GAS_RETURN_WINDOW = 60000;
+unsigned long gasWarningStart = 0;
+bool gasWindowOpen = false;        // still waiting to see if gas returns in time
+bool gasReturnedInTime = false;    // true = gas returned in time -> 196 allowed         // the limit currently in use
 
 // =====================================================
 // STATUS
@@ -154,6 +206,24 @@ bool accelWarning = false;
 // MQ6 must first go below 800 before
 // the warning can be triggered again.
 bool gasSafe = true;
+// Temperature / humidity warnings
+bool tempWarning = false;
+bool humWarning  = false;
+bool tempSafe = true;     // value was below the limit -> a new warning may start
+bool humSafe  = true;
+
+// Limits in use (they change with the mode)
+float TEMP_WARNING = 40.0;   // C
+float HUM_WARNING  = 90.0;   // %
+
+const float TEMP_WARNING_PROTOTYPE = 40.0;
+const float HUM_WARNING_PROTOTYPE  = 90.0;
+const float TEMP_WARNING_PRODUCT   = 35.0;   // product mode = more sensitive
+const float HUM_WARNING_PRODUCT    = 80.0;
+
+// The value must fall this far below the limit before a NEW warning can start
+const float TEMP_HYST = 1.0;
+const float HUM_HYST  = 3.0;
 
 // =====================================================
 // SCREEN
@@ -233,23 +303,31 @@ float getTotalAcceleration() {
 // =====================================================
 // CHECK 10% ADXL CHANGE
 // =====================================================
+// Landslide limit in use right now.
+// PRODUCT mode is less sensitive while a gas warning is active, because the
+// blinking LED and handling the board can look like a small landslide.
+float currentAdxlLimit()
+{
+  if (currentMode == MODE_PRODUCT && gasWarning) return ADXL_LIMIT_PRODUCT_GAS;
+  return adxlLimit;
+}
 
-bool adxlChanged10Percent() {
-
+bool adxlChanged10Percent()
+{
   if (!adxlBaseSet || adxlRecalibrating) {
     return false;
   }
 
-  // Calculate percentage change for each axis
   float xChange = abs(accelX - baseX);
   float yChange = abs(accelY - baseY);
   float zChange = abs(accelZ - baseZ);
 
-  float xLimit = max(abs(baseX) * ADXL_CHANGE_PERCENT, 0.05f);
-  float yLimit = max(abs(baseY) * ADXL_CHANGE_PERCENT, 0.05f);
-  float zLimit = max(abs(baseZ) * ADXL_CHANGE_PERCENT, 0.05f);
+  float limit = currentAdxlLimit();
+  float xLimit = limit;
+  float yLimit = limit;
+  float zLimit = limit;
 
-  // Warning if ANY axis changes more than 10%
+  // Warning if ANY axis changes more than the limit
   if (xChange > xLimit ||
       yChange > yLimit ||
       zChange > zLimit) {
@@ -375,8 +453,8 @@ String htmlPage()
       <label>Wi-Fi Name (SSID)</label>
       <input name="ssid" type="text" maxlength="63" required>
 
-      <label>Wi-Fi Password</label>
-      <input name="password" type="password" maxlength="63">
+            <label>Wi-Fi Password</label>
+      <input name="password" type="text" maxlength="63" autocapitalize="none" autocorrect="off" spellcheck="false">
 
       <button type="submit">Save & Connect</button>
     </form>
@@ -448,6 +526,7 @@ void handleWiFiSave()
   setupAPMode = false;
 
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), password.c_str());
 
   wifiConnectStart = millis();
@@ -530,6 +609,7 @@ void loadWiFiCredentials()
   Serial.println(ssid); 
  
   WiFi.mode(WIFI_STA); 
+  WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), password.c_str()); 
  
   wifiConnectStart = millis(); 
@@ -549,6 +629,9 @@ void maintainWiFi()
   return; 
 } 
 firebaseServerOnline = false;
+  historySessionActive = false;
+  historyFirstCleanupDone = false;
+  historyRecordCount = 0;
  
   // Retry the saved Wi-Fi without blocking the sensor/buttons. 
   if (millis() - lastWiFiRetry >= WIFI_RETRY_INTERVAL) { 
@@ -565,18 +648,7 @@ firebaseServerOnline = false;
       WiFi.begin(ssid.c_str(), password.c_str()); 
       wifiConnectStart = millis(); 
     } 
-  } 
- 
-  // If the saved Wi-Fi cannot be reached, create setup AP again. 
-  if (wifiConfigured && 
-      wifiConnectStart != 0 && 
-      millis() - wifiConnectStart >= WIFI_CONNECT_TIMEOUT) { 
- 
-    Serial.println("Wi-Fi connection timeout."); 
-    Serial.println("Starting Wi-Fi setup page."); 
- 
-    startWiFiSetupAP(); 
-  } 
+  }  
 } 
  
 void resetWiFiSettings() 
@@ -588,7 +660,10 @@ void resetWiFiSettings()
   wifiPrefs.end(); 
  
   wifiConfigured = false; 
-  firebaseStarted = false; 
+  firebaseStarted = false;
+  historySessionActive = false;
+  historyFirstCleanupDone = false;
+  historyRecordCount = 0; 
  
   WiFi.disconnect(true, true); 
   delay(100); 
@@ -600,233 +675,374 @@ void resetWiFiSettings()
 // START FIREBASE 
 // ===================================================== 
  
-void startFirebase() { 
- 
-  if (WiFi.status() != WL_CONNECTED) { 
-    return; 
-  } 
- 
-  Serial.println("Starting Firebase..."); 
- 
-  config.api_key = FIREBASE_API_KEY; 
-  config.database_url = FIREBASE_DATABASE_URL; 
- 
-  auth.user.email = FIREBASE_USER_EMAIL; 
-  auth.user.password = FIREBASE_USER_PASSWORD; 
- 
-  // Recommended SSL buffers for Firebase-ESP-Client v4.4.x 
-fbdo.setBSSLBufferSize(4096, 1024); 
-fbCommand.setBSSLBufferSize(4096, 1024); 
- 
-fbdo.setResponseSize(2048); 
-fbCommand.setResponseSize(2048); 
- 
-Firebase.begin(&config, &auth); 
-Firebase.reconnectWiFi(true); 
- 
-firebaseFailCount = 0; 
-lastFirebaseRestart = millis(); 
- 
-if (Firebase.ready()) 
-{ 
-  firebaseStarted = true; 
-  Serial.println("Firebase started and ready"); 
-} 
-else 
-{ 
-  firebaseStarted = false; 
-  Serial.println("Firebase started but NOT ready"); 
-} 
- 
-  Serial.println("Firebase started"); 
-} 
- 
-void maintainFirebase() 
-{ 
-  // Wi-Fi not connected 
-  if (WiFi.status() != WL_CONNECTED)
+void startFirebase()
 {
-  firebaseStarted = false;
-  firebaseServerOnline = false;
-  return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  Serial.println("Starting Firebase...");
+
+  config.api_key = FIREBASE_API_KEY;
+  config.database_url = FIREBASE_DATABASE_URL;
+  auth.user.email = FIREBASE_USER_EMAIL;
+  auth.user.password = FIREBASE_USER_PASSWORD;
+
+  config.timeout.socketConnection = 10 * 1000;
+  config.timeout.serverResponse   = 10 * 1000;
+
+  fbdo.setBSSLBufferSize(4096, 1024);
+  fbCommand.setBSSLBufferSize(4096, 1024);
+  fbHistory.setBSSLBufferSize(8192, 2048);
+
+  fbdo.setResponseSize(2048);
+  fbCommand.setResponseSize(2048);
+  fbHistory.setResponseSize(32768);
+
+  Firebase.reconnectWiFi(true);
+  Firebase.begin(&config, &auth);
+
+  firebaseFailCount = 0;
+  firebaseStarted = true;
 } 
  
-  // Firebase is running 
-  if (firebaseStarted) 
-  { 
-    // Check whether Firebase is actually ready 
-    if (!Firebase.ready()) 
-    { 
-      return; 
-    } 
- 
-    return; 
-  } 
- 
-  // Wait before trying Firebase again 
-  if (millis() - lastFirebaseRestart < FIREBASE_RESTART_INTERVAL) 
-  { 
-    return; 
-  } 
- 
-  Serial.println("Trying to start Firebase..."); 
- 
-  startFirebase(); 
+void maintainFirebase()
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    firebaseServerOnline = false;
+    return;
+  }
+
+  if (!firebaseStarted) startFirebase();
 } 
  
 // ===================================================== 
 // UPLOAD SENSOR DATA TO FIREBASE 
 // ===================================================== 
  
-void uploadToFirebase() { 
- 
-  if (WiFi.status() != WL_CONNECTED) { 
-    return; 
-  } 
- 
-  if (!firebaseStarted) { 
-    return; 
-  } 
- 
-  if (!Firebase.ready()) { 
-    return; 
-  } 
- 
-  FirebaseJson json; 
- 
-  json.set("temperature", temperature); 
-  json.set("humidity", humidity); 
-  json.set("gas", gasValue); 
-  json.set("accelX", accelX); 
-  json.set("accelY", accelY); 
-  json.set("accelZ", accelZ); 
-  json.set("gasWarning", gasWarning); 
-  json.set("accelWarning", accelWarning); 
-  json.set("lastUpdate/.sv", "timestamp"); 
- 
-  if (Firebase.RTDB.updateNode(&fbdo, "/sensors", &json)) {
+bool saveHistoryRecord(uint64_t timestamp)
+{
+  FirebaseJson historyJson;
+  historyJson.set("timestamp", (double)timestamp);
+  historyJson.set("temperature", temperature);
+  historyJson.set("humidity", humidity);
+  historyJson.set("gas", gasValue);
+  historyJson.set("accelX", accelX);
+  historyJson.set("accelY", accelY);
+  historyJson.set("accelZ", accelZ);
+  historyJson.set("gasWarning", gasWarning);
+  historyJson.set("accelWarning", accelWarning);
+  historyJson.set("tempWarning", tempWarning);
+  historyJson.set("humWarning", humWarning);
 
-  Serial.println("Firebase: sensor data uploaded");
+  char timestampText[24];
+  snprintf(timestampText, sizeof(timestampText), "%llu", (unsigned long long)timestamp);
+  String historyPath = "/history/";
+  historyPath += timestampText;
 
-  firebaseServerOnline = true;
-
-  firebaseFailCount = 0;
-} 
-  else {
-
-  firebaseServerOnline = false;
-
+  if (Firebase.RTDB.setJSON(&fbHistory, historyPath.c_str(), &historyJson))
+  {
+    Serial.print("History record saved: ");
+    Serial.println(timestampText);
+    return true;
+  }
+  Serial.print("History save failed: ");
+  Serial.println(fbHistory.errorReason());
+  return false;
+}
+void markFirebaseFailure(const String &reason)
+{
   firebaseFailCount++;
 
-  Serial.print("Firebase upload failed: "); 
-    Serial.println(fbdo.errorReason()); 
- 
-    Serial.print("Firebase failures: "); 
-    Serial.println(firebaseFailCount); 
- 
-    // Too many consecutive failures. 
-    // Allow Firebase to be restarted. 
-    if (firebaseFailCount >= FIREBASE_MAX_FAILURES) { 
- 
-      Serial.println("Firebase connection unstable."); 
-      Serial.println("Firebase will be restarted."); 
- 
-      firebaseStarted = false; 
-      firebaseFailCount = 0; 
-    } 
-  } 
+  Serial.print("Firebase failure #");
+  Serial.print(firebaseFailCount);
+  Serial.print(": ");
+  Serial.println(reason);
+  Serial.print("Free heap: ");
+  Serial.println(ESP.getFreeHeap());
+
+      if (firebaseFailCount == 3)
+  {
+    Serial.print("RSSI: ");
+    Serial.println(WiFi.RSSI());
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Gateway: ");
+    Serial.println(WiFi.gatewayIP());
+
+    IPAddress dbIP;
+    int dnsOK = WiFi.hostByName(
+      "mining-smart-monitor-default-rtdb.asia-southeast1.firebasedatabase.app", dbIP);
+    Serial.print("DNS: ");
+    Serial.println(dnsOK == 1 ? dbIP.toString() : String("FAILED"));
+
+    if (dnsOK == 1)
+    {
+      WiFiClient testClient;
+
+      Serial.print("TCP test Firebase:443 -> ");
+      Serial.println(testClient.connect(dbIP, 443, 5000) ? "OK" : "FAILED");
+      testClient.stop();
+
+      Serial.print("TCP test 8.8.8.8:53 -> ");
+      Serial.println(testClient.connect(IPAddress(8, 8, 8, 8), 53, 5000) ? "OK" : "FAILED");
+      testClient.stop();
+    }
+  }
+
+  historySessionActive = false;
+  historyFirstCleanupDone = false;
+  historyRecordCount = 0;
+
+  if (firebaseFailCount >= FIREBASE_OFFLINE_AFTER)
+    firebaseServerOnline = false;
+
+  // Every 3rd failure, drop the SSL sessions so the next try is a fresh connection
+  if (firebaseFailCount % 3 == 0)
+  {
+    fbdo.clear();
+    fbCommand.clear();
+    fbHistory.clear();
+  }
+}
+
+void uploadToFirebase()
+{
+  if (WiFi.status() != WL_CONNECTED || !firebaseStarted) return;
+
+  if (!Firebase.ready())
+  {
+    markFirebaseFailure("not ready (token/connection)");
+    return;
+  }
+
+  FirebaseJson json;
+  json.set("temperature", temperature);
+  json.set("humidity", humidity);
+  json.set("gas", gasValue);
+  json.set("accelX", accelX);
+  json.set("accelY", accelY);
+  json.set("accelZ", accelZ);
+  json.set("gasWarning", gasWarning);
+  json.set("accelWarning", accelWarning);
+  json.set("tempWarning", tempWarning);
+  json.set("humWarning", humWarning);
+  json.set("mode", currentMode);
+  json.set("lastUpdate/.sv", "timestamp");
+
+  if (Firebase.RTDB.updateNode(&fbdo, "/sensors", &json))
+  {
+    Serial.println("Firebase: sensor data uploaded");
+    firebaseServerOnline = true;
+    firebaseFailCount = 0;
+    lastFirebaseSuccess = millis();
+    dotOnUntil = millis() + 400;   // flash the status dot for 0.4 s
+
+    #if ENABLE_HISTORY
+        if (Firebase.RTDB.getDouble(&fbHistory, "/sensors/lastUpdate"))
+    {
+      uint64_t serverTimestamp = (uint64_t)fbHistory.doubleData();
+      if (serverTimestamp > 0)
+        saveHistoryRecord(serverTimestamp);
+    }
+    else
+    {
+      Serial.print("Could not read Firebase timestamp: ");
+      Serial.println(fbHistory.errorReason());
+    }
+    #endif
+  }
+  else
+  {
+    markFirebaseFailure(fbdo.errorReason());
+  }
 } 
  
 // ===================================================== 
 // CHECK FIREBASE REMOTE COMMAND 
 // ===================================================== 
  
-void checkFirebaseCommand() 
-{ 
-  if (WiFi.status() != WL_CONNECTED) 
-    return; 
- 
-  if (!firebaseStarted) 
-    return; 
- 
-  if (!Firebase.ready()) 
-    return; 
- 
-  lastFirebaseCommandCheck = millis(); 
- 
-  // -------------------------------------------- 
-  // READ COMMAND USING SEPARATE FirebaseData 
-  // -------------------------------------------- 
- 
-  if (Firebase.RTDB.getInt(&fbCommand, "/sensors/command")) 
-  { 
-    firebaseCommand = fbCommand.intData(); 
- 
-    if (firebaseCommand == 2) 
-    { 
-      Serial.println("Firebase command 2 received"); 
- 
-      // ========================================== 
-      // STOP MQ6 WARNING 
-      // ========================================== 
- 
-      if (gasWarning) 
-      { 
-        if (gasValue < GAS_WARNING) 
-        { 
-          gasWarning = false; 
-          gasSafe = true; 
- 
-          Serial.println("MQ6 WARNING STOPPED BY FIREBASE"); 
-        } 
-        else 
-        { 
-          Serial.println("MQ6 GAS STILL HIGH - WARNING ACTIVE"); 
-        } 
-      } 
- 
-      // ========================================== 
-      // STOP ADXL WARNING 
-      // ========================================== 
- 
-      if (accelWarning) 
-      { 
-        accelWarning = false; 
- 
-        adxlBaseSet = false; 
-        adxlRecalibrating = true; 
- 
-        stableStartTime = 0; 
- 
-        Serial.println("LANDSLIDE WARNING STOPPED BY FIREBASE"); 
-        Serial.println("ADXL WAITING FOR STABLE VALUE"); 
-      } 
- 
-      // ========================================== 
-      // RESET COMMAND TO 0 
-      // ========================================== 
- 
-      if (Firebase.RTDB.setInt( 
-            &fbCommand, 
-            "/sensors/command", 
-            0)) 
-      { 
-        Serial.println("Firebase command reset to 0"); 
-      } 
-      else 
-      { 
-        Serial.print("Command reset failed: "); 
-        Serial.println(fbCommand.errorReason()); 
-      } 
- 
-      firebaseCommand = 0; 
-    } 
-  } 
-  else 
-  { 
-    Serial.print("Firebase command read failed: "); 
-    Serial.println(fbCommand.errorReason()); 
-  } 
+// =====================================================
+// APPLY MODE
+// =====================================================
+
+// Take a new ADXL baseline (waits for 2 s of stable readings)
+void restartADXLCalibration()
+{
+  adxlBaseSet = false;
+  adxlRecalibrating = true;
+  stableStartTime = 0;
+  adxlChangeCount = 0;
+}
+void applyMode(int mode, bool saveToFlash)
+{
+  if (mode == MODE_PRODUCT)
+  {
+    currentMode = MODE_PRODUCT;
+    GAS_WARNING = GAS_WARNING_PRODUCT;
+    TEMP_WARNING = TEMP_WARNING_PRODUCT;
+    HUM_WARNING  = HUM_WARNING_PRODUCT;
+    adxlLimit   = ADXL_LIMIT_PRODUCT;
+  }
+  else
+  {
+    currentMode = MODE_PROTOTYPE;
+    GAS_WARNING = GAS_WARNING_PROTOTYPE;
+    TEMP_WARNING = TEMP_WARNING_PROTOTYPE;
+    HUM_WARNING  = HUM_WARNING_PROTOTYPE;
+    adxlLimit   = ADXL_LIMIT_PROTOTYPE;
+  }
+
+  adxlChangeCount = 0;
+
+    gasWindowOpen = false;
+  gasReturnedInTime = false;
+
+  if (saveToFlash)
+  {
+    modePrefs.begin("mode", false);
+    modePrefs.putInt("m", currentMode);
+    modePrefs.end();
+
+    // show the first page so the new mode name is visible
+    currentScreen = 0;
+    lastScreenChange = millis();
+  }
+
+  Serial.print("MODE = ");
+  Serial.println(currentMode == MODE_PRODUCT ? "PRODUCT" : "PROTOTYPE");
+}
+
+// =====================================================
+// WRITE COMMAND
+// =====================================================
+
+void writeCommand(int value)
+{
+  if (Firebase.RTDB.setInt(&fbCommand, "/sensors/command", value))
+  {
+    firebaseCommand = value;
+    Serial.print("Firebase command set to ");
+    Serial.println(value);
+  }
+  else
+  {
+    Serial.print("Command write failed: ");
+    Serial.println(fbCommand.errorReason());
+  }
+}
+
+// =====================================================
+// CHECK FIREBASE REMOTE COMMAND
+// =====================================================
+
+void checkFirebaseCommand()
+{
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!firebaseStarted) return;
+  if (!Firebase.ready()) return;
+
+  lastFirebaseCommandCheck = millis();
+
+  if (!Firebase.RTDB.getInt(&fbCommand, "/sensors/command"))
+  {
+    Serial.print("Firebase command read failed: ");
+    Serial.println(fbCommand.errorReason());
+    return;
+  }
+
+  firebaseCommand = fbCommand.intData();
+
+  // ---------------------------------------------
+  // MODE SWITCH: 786 = prototype, 404 = product
+  // ---------------------------------------------
+  if (firebaseCommand == CMD_MODE_PROTOTYPE ||
+      firebaseCommand == CMD_MODE_PRODUCT)
+  {
+    int newMode = (firebaseCommand == CMD_MODE_PRODUCT) ? MODE_PRODUCT : MODE_PROTOTYPE;
+
+    Serial.print("Firebase mode command: ");
+    Serial.println(firebaseCommand);
+
+    if (newMode != currentMode) applyMode(newMode, true);
+
+    writeCommand(0);
+    return;
+  }
+
+  // ---------------------------------------------
+  // STOP WARNING (from website / app)
+  // ---------------------------------------------
+  if (firebaseCommand == CMD_STOP_WARNING)
+  {
+    Serial.println("Firebase command 2 received");
+
+            if (gasWarning)
+    {
+      if (currentMode == MODE_PRODUCT)
+      {
+        // PRODUCT: same as before - stops only when gas is below the limit
+        if (gasValue < GAS_WARNING)
+        {
+          gasWarning = false;
+          gasSafe = true;
+
+          // take a new ADXL baseline so the board's new position is not a landslide
+          if (!accelWarning) restartADXLCalibration();
+
+          Serial.println("MQ6 WARNING STOPPED BY FIREBASE");
+        }
+        else
+        {
+          Serial.println("MQ6 GAS STILL HIGH - WARNING ACTIVE");
+        }
+      }
+      else
+      {
+        // PROTOTYPE: stops whenever the command arrives
+        gasWarning = false;
+        gasSafe = (gasValue < GAS_WARNING);
+        Serial.println("MQ6 WARNING STOPPED BY FIREBASE");
+      }
+    }
+
+    if (accelWarning)
+    {
+      accelWarning = false;
+
+      adxlBaseSet = false;
+      adxlRecalibrating = true;
+      stableStartTime = 0;
+
+      Serial.println("LANDSLIDE WARNING STOPPED BY FIREBASE");
+      Serial.println("ADXL WAITING FOR STABLE VALUE");
+    }
+        if (tempWarning || humWarning)
+    {
+      tempWarning = false;
+      humWarning  = false;
+
+      tempSafe = (temperature < TEMP_WARNING - TEMP_HYST);
+      humSafe  = (humidity < HUM_WARNING - HUM_HYST);
+
+      Serial.println("TEMP/HUMIDITY WARNING STOPPED BY FIREBASE");
+    }
+
+    writeCommand(0);
+    return;
+  }
+
+  // ---------------------------------------------
+  // PRODUCT MODE: 196 only for a gas warning that
+  // returned below the safe limit within 1 minute
+  // ---------------------------------------------
+  if (gas196Allowed())
+  {
+    if (firebaseCommand == 0) writeCommand(CMD_PRODUCT_WARNING);
+  }
+  else if (firebaseCommand == CMD_PRODUCT_WARNING)
+  {
+    writeCommand(0);   // not allowed (or warning off) -> back to 0
+  }
 } 
  
 // ===================================================== 
@@ -849,6 +1065,33 @@ void readSensors() {
   if (!isnan(h)) { 
     humidity = h; 
   } 
+    // ===================================================
+  // TEMPERATURE / HUMIDITY WARNINGS
+  // ===================================================
+
+  // Temperature
+  if (temperature < TEMP_WARNING - TEMP_HYST)
+  {
+    tempSafe = true;                       // allows a NEW warning later
+  }
+  else if (temperature >= TEMP_WARNING && tempSafe)
+  {
+    tempWarning = true;
+    tempSafe = false;
+    Serial.println("!!! TEMPERATURE WARNING !!!");
+  }
+
+  // Humidity
+  if (humidity < HUM_WARNING - HUM_HYST)
+  {
+    humSafe = true;
+  }
+  else if (humidity >= HUM_WARNING && humSafe)
+  {
+    humWarning = true;
+    humSafe = false;
+    Serial.println("!!! HUMIDITY WARNING !!!");
+  }
  
  
   // =================================================== 
@@ -882,21 +1125,36 @@ void readSensors() {
 // ADXL345 LANDSLIDE WARNING 
 // =================================================== 
  
-if ( 
-  adxlBaseSet && 
-  !adxlRecalibrating && 
-  adxlChanged10Percent() 
-) { 
- 
-  if (!accelWarning) { 
-    accelWarning = true; 
- 
-    Serial.println(); 
-    Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!"); 
-    Serial.println("!!! LANDSLIDE WARNING !!!"); 
-    Serial.println("!!! ADXL345 MOVEMENT !!!"); 
-    Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!"); 
-  } 
+if (adxlBaseSet &&
+    !adxlRecalibrating &&
+    millis() >= adxlIgnoreUntil &&
+    adxlChanged10Percent())
+{
+  adxlChangeCount++;
+
+  if (adxlChangeCount >= ADXL_CONFIRM_READINGS && !accelWarning)
+  {
+    accelWarning = true;
+
+    Serial.println();
+    Serial.println("!!! LANDSLIDE WARNING !!!");
+    Serial.print("LIMIT: ");
+    Serial.print(currentAdxlLimit(), 2);
+    Serial.print(" | gasWarning: ");
+    Serial.println(gasWarning);
+    Serial.print("BASE X/Y/Z: ");
+    Serial.print(baseX, 2); Serial.print(" ");
+    Serial.print(baseY, 2); Serial.print(" ");
+    Serial.println(baseZ, 2);
+    Serial.print("NOW  X/Y/Z: ");
+    Serial.print(accelX, 2); Serial.print(" ");
+    Serial.print(accelY, 2); Serial.print(" ");
+    Serial.println(accelZ, 2);
+  }
+}
+else
+{
+  adxlChangeCount = 0;
 } 
   } 
  
@@ -906,28 +1164,67 @@ if (
 // =================================================== 
  
 // Gas has returned to safe level 
-if (gasValue < GAS_WARNING) 
-{ 
-  gasSafe = true; 
- 
-  // Automatically remove warning when gas 
-  // goes below 800 
-  gasWarning = false; 
-} 
- 
-// Gas is dangerous 
-else if (gasValue >= GAS_WARNING) 
-{ 
-  // Only trigger a new warning after 
-  // the gas previously became safe. 
-  if (gasSafe) 
-  { 
-    gasWarning = true; 
-    gasSafe = false; 
- 
-    Serial.println("!!! MQ6 GAS WARNING !!!"); 
-  } 
-} 
+     if (currentMode == MODE_PRODUCT)
+  {
+    // Very sensitive. Ignore gas for the first minute while the MQ6 heats up.
+    // The warning stays ON until it is switched off (OK button or command 2).
+    if (millis() >= GAS_WARMUP_PRODUCT && gasValue >= GAS_WARNING)
+    {
+      if (!gasWarning)
+      {
+        gasWarning = true;
+        gasSafe = false;
+
+        // start the 1-minute window
+        gasWarningStart = millis();
+        gasWindowOpen = true;
+        gasReturnedInTime = false;
+
+        Serial.println("!!! MQ6 GAS WARNING (PRODUCT) !!!");
+      }
+    }
+
+    if (gasWarning)
+    {
+      if (gasWindowOpen)
+      {
+        if (gasValue < GAS_WARNING)
+        {
+          // back below the safe limit within 1 minute -> 196 is allowed
+          gasReturnedInTime = true;
+          gasWindowOpen = false;
+          Serial.println("GAS RETURNED TO SAFE WITHIN 1 MINUTE");
+        }
+        else if (millis() - gasWarningStart >= GAS_RETURN_WINDOW)
+        {
+          // did not return in time -> command stays 0
+          gasWindowOpen = false;
+          Serial.println("GAS DID NOT RETURN WITHIN 1 MINUTE - COMMAND STAYS 0");
+        }
+      }
+    }
+    else
+    {
+      // no gas warning -> reset
+      gasWindowOpen = false;
+      gasReturnedInTime = false;
+    }
+  }
+    else
+  {
+    // PROTOTYPE: the warning stays ON until OK button or command 2
+    if (gasValue < GAS_WARNING)
+    {
+      gasSafe = true;     // allows a NEW warning later, but does NOT clear the current one
+    }
+    else if (gasSafe)
+    {
+      if (!gasWarning) Serial.println("!!! MQ6 GAS WARNING !!!");
+
+      gasWarning = true;
+      gasSafe = false;
+    }
+  }
 } 
  
  
@@ -937,38 +1234,67 @@ else if (gasValue >= GAS_WARNING)
  
 bool anyWarning() { 
  
-  return gasWarning || accelWarning; 
+    return gasWarning || accelWarning || tempWarning || humWarning; 
 } 
+// 196 is allowed only for a GAS warning (product mode) that returned below
+// the safe limit within 1 minute. Landslide never uses 196.
+bool gas196Allowed()
+{
+  return currentMode == MODE_PRODUCT && gasWarning && gasReturnedInTime;
+}
  
  
 // ===================================================== 
 // SIH SCREEN 
 // ===================================================== 
  
-void showSIH() { 
- 
-  display.clearDisplay(); 
- 
-  display.setTextColor( 
-    SSD1306_WHITE 
-  ); 
- 
-  display.setTextSize(2); 
- 
-  display.setCursor(25, 5); 
- 
-  display.println("MINING"); 
- 
-  display.setTextSize(1); 
- 
-  display.setCursor(18, 45); 
- 
-  display.println( 
-    "SMART MONITOR" 
-  ); 
- 
-  display.display(); 
-} 
+// Status dot on screen 0:
+//   server offline / connecting -> blinks continually
+//   data just uploaded          -> short ON flash
+//   otherwise                   -> OFF
+bool statusDotOn()
+{
+  // Wi-Fi is online but the server is offline -> trying to reconnect: blink continually
+  if (!setupAPMode &&
+      WiFi.status() == WL_CONNECTED &&
+      !firebaseServerOnline)
+  {
+    return (millis() / 500) % 2 == 0;
+  }
+
+  // Data was just uploaded -> one short blink
+  if (millis() < dotOnUntil) return true;
+
+  // Wi-Fi offline, Wi-Fi not set, or nothing happening -> off
+  return false;
+}
+
+void showSIH()
+{
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(25, 4);
+  display.println("MINING");
+
+  display.setTextSize(1);
+  display.setCursor(18, 28);
+  display.println("SMART MONITOR");
+
+  // Mode name below the title
+  const char *modeName = (currentMode == MODE_PRODUCT) ? "PRODUCT MODE" : "PROTOTYPE MODE";
+  int textWidth = strlen(modeName) * 6;
+
+  display.drawLine(0, 44, 127, 44, SSD1306_WHITE);
+  display.setCursor((SCREEN_WIDTH - textWidth) / 2, 52);
+  display.println(modeName);
+
+  // Status dot, top right corner
+  if (statusDotOn()) display.fillCircle(123, 4, 2, SSD1306_WHITE);
+
+  display.display();
+}
  
  
 // ===================================================== 
@@ -1296,20 +1622,67 @@ void showADXLWarning()
 // WARNING SCREEN 
 // ===================================================== 
  
-void showWarningScreen() { 
- 
-  // MQ6 warning gets priority 
-  if (gasWarning) { 
- 
-    showMQWarning(); 
- 
-  } 
- 
-  // ADXL warning 
-  else if (accelWarning) { 
- 
-    showADXLWarning(); 
-  } 
+void showTempWarning()
+{
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(10, 0);
+  display.println("WARNING!");
+
+  display.setTextSize(1);
+  display.setCursor(0, 25);
+  display.println("HIGH TEMPERATURE");
+
+  display.setTextSize(2);
+  display.setCursor(20, 42);
+  display.print(temperature, 1);
+  display.print(" C");
+
+  display.display();
+}
+
+void showHumWarning()
+{
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(10, 0);
+  display.println("WARNING!");
+
+  display.setTextSize(1);
+  display.setCursor(0, 25);
+  display.println("HIGH HUMIDITY");
+
+  display.setTextSize(2);
+  display.setCursor(20, 42);
+  display.print(humidity, 1);
+  display.print(" %");
+
+  display.display();
+}
+
+void showWarningScreen()
+{
+  // If several warnings are active, show them one by one (2 s each)
+  int active[4];
+  int n = 0;
+
+  if (gasWarning)   active[n++] = 0;
+  if (accelWarning) active[n++] = 1;
+  if (tempWarning)  active[n++] = 2;
+  if (humWarning)   active[n++] = 3;
+
+  if (n == 0) return;
+
+  int which = active[(millis() / 2000) % n];
+
+  if (which == 0)      showMQWarning();
+  else if (which == 1) showADXLWarning();
+  else if (which == 2) showTempWarning();
+  else                 showHumWarning();
 } 
  
  
@@ -1506,7 +1879,10 @@ void setADXLBase()
  
 void checkOKButton() 
 { 
-  bool pressed = digitalRead(OK_BUTTON) == LOW; 
+    bool pressed = digitalRead(OK_BUTTON) == LOW;
+
+  if (pressed) adxlIgnoreUntil = millis() + ADXL_IGNORE_AFTER_BUTTON; 
+  
  
   // Button just pressed 
   if (pressed && !okWasPressed) 
@@ -1516,34 +1892,45 @@ void checkOKButton()
   } 
  
   // Button is being held 
-  if (pressed && okWasPressed) 
+    if (pressed && okWasPressed && !longPressHandled) 
   { 
     if (millis() - okPressStart >= LONG_PRESS) 
     { 
       // Prevent the action from repeating while button remains held 
-      okWasPressed = false; 
+            longPressHandled = true; 
  
       // ------------------------------- 
       // STOP MQ6 WARNING 
       // ------------------------------- 
-      if (gasWarning) 
-{ 
-  // Only allow OK to stop the warning 
-  // if gas is already below 800. 
-  if (gasValue < GAS_WARNING) 
-  { 
-    gasWarning = false; 
-    gasSafe = true; 
- 
-    Serial.println("MQ6 WARNING STOPPED - GAS SAFE"); 
-  } 
-  else 
-  { 
-    // Gas is still >= 800. 
-    // Do NOT allow the warning to stay OFF. 
-    Serial.println("MQ6 GAS STILL HIGH - WARNING ACTIVE"); 
-  } 
-} 
+            if (gasWarning)
+      {
+        if (currentMode == MODE_PRODUCT)
+        {
+          // PRODUCT: same as before - OK works only when gas is below the limit
+          if (gasValue < GAS_WARNING)
+          {
+            gasWarning = false;
+            gasSafe = true;
+
+            // the button press may have moved the board: take a new ADXL baseline
+            if (!accelWarning) restartADXLCalibration();
+
+            Serial.println("MQ6 WARNING STOPPED - GAS SAFE");
+          }
+          else
+          {
+            Serial.println("MQ6 GAS STILL HIGH - WARNING ACTIVE");
+          }
+        }
+        else
+        {
+          // PROTOTYPE: OK always stops the warning
+          gasWarning = false;
+          gasSafe = (gasValue < GAS_WARNING);
+
+          Serial.println("MQ6 WARNING STOPPED BY OK BUTTON");
+        }
+      } 
  
       // ------------------------------- 
       // STOP ADXL WARNING 
@@ -1561,6 +1948,20 @@ void checkOKButton()
         Serial.println("LANDSLIDE WARNING STOPPED"); 
         Serial.println("ADXL WAITING FOR STABLE VALUE"); 
       } 
+
+            // -------------------------------
+      // STOP TEMPERATURE / HUMIDITY WARNING
+      // -------------------------------
+      else if (tempWarning || humWarning)
+      {
+        tempWarning = false;
+        humWarning  = false;
+
+        tempSafe = (temperature < TEMP_WARNING - TEMP_HYST);
+        humSafe  = (humidity < HUM_WARNING - HUM_HYST);
+
+        Serial.println("TEMP/HUMIDITY WARNING STOPPED");
+      }
  
       // ------------------------------- 
       // CHANGE WI-FI FROM WI-FI SCREEN 
@@ -1583,7 +1984,8 @@ void checkOKButton()
   // Button released 
   if (!pressed) 
   { 
-    okWasPressed = false; 
+    okWasPressed = false;
+    longPressHandled = false; 
   } 
 } 
  
@@ -1620,6 +2022,7 @@ void checkChangeButton()
   } 
  
   lastPressTime = millis(); 
+  adxlIgnoreUntil = millis() + ADXL_IGNORE_AFTER_BUTTON;
  
   Serial.println("CHANGE BUTTON PRESSED"); 
  
@@ -1653,6 +2056,57 @@ void checkChangeButton()
   // Immediately show selected screen 
   showCurrentScreen(); 
 } 
+
+// =====================================================
+// CONNECTION WATCHDOG (restart like power-ON)
+// =====================================================
+
+const unsigned long RESTART_IF_SERVER_DOWN = 30000;   // Wi-Fi OK, no upload for 60 s
+const unsigned long RESTART_IF_WIFI_DOWN   = 600000;  // Wi-Fi down for 10 min
+
+void connectionWatchdog()
+{
+  static bool wasConnected = false;
+  static unsigned long connectedSince = 0;
+  static unsigned long disconnectedSince = 0;
+
+  // Not during Wi-Fi setup page
+  if (setupAPMode || !wifiConfigured) return;
+
+  unsigned long now = millis();
+  bool connected = (WiFi.status() == WL_CONNECTED);
+
+  if (connected && !wasConnected)  connectedSince = now;
+  if (!connected && wasConnected)  disconnectedSince = now;
+  wasConnected = connected;
+
+  // Never reboot while a gas / landslide warning is active
+  if (anyWarning()) return;
+
+  bool mustRestart = false;
+
+  if (connected)
+  {
+    // Time since the last good upload (or since Wi-Fi came back)
+    unsigned long reference =
+      (lastFirebaseSuccess > connectedSince) ? lastFirebaseSuccess : connectedSince;
+
+    if (now - reference >= RESTART_IF_SERVER_DOWN) mustRestart = true;
+  }
+  else
+  {
+    if (now - disconnectedSince >= RESTART_IF_WIFI_DOWN) mustRestart = true;
+  }
+
+  if (mustRestart)
+  {
+    Serial.println("WATCHDOG: connection lost, restarting ESP32");
+    Serial.print("Free heap: ");
+    Serial.println(ESP.getFreeHeap());
+    delay(300);
+    ESP.restart();
+  }
+}
  
 // ===================================================== 
 // SETUP 
@@ -1704,7 +2158,12 @@ attachInterrupt(
   // ADC 
   // =================================================== 
  
+   // GPIO5: ON = normal
+  pinMode(NORMAL_PIN, OUTPUT);
+  digitalWrite(NORMAL_PIN, HIGH);
+
   analogReadResolution(12); 
+  
  
  
   // =================================================== 
@@ -1784,6 +2243,12 @@ attachInterrupt(
   // If Wi-Fi is already saved, connection starts in 
   // the background without blocking the device. 
  
+   // Load the saved mode (default: prototype)
+  modePrefs.begin("mode", true);
+  int savedMode = modePrefs.getInt("m", MODE_PROTOTYPE);
+  modePrefs.end();
+  applyMode(savedMode, false);
+
   loadWiFiCredentials(); 
  
   // =================================================== 
@@ -1844,6 +2309,7 @@ void loop()
   // =================================================== 
   maintainWiFi(); 
   maintainFirebase(); 
+  connectionWatchdog();
  
   // =================================================== 
   // BUTTONS FIRST 
@@ -1854,9 +2320,21 @@ void loop()
   // =================================================== 
   // FIREBASE REMOTE COMMAND 
   // =================================================== 
-  if (now - lastFirebaseCommandCheck >= FIREBASE_COMMAND_INTERVAL) 
-  { 
-    checkFirebaseCommand(); 
+  // When a warning or the 196 condition changes, check/write the command immediately
+  static bool prevWarning = false;
+  static bool prev196 = false;
+  bool warningNow = anyWarning();
+  bool want196Now = gas196Allowed();
+  if (warningNow != prevWarning || want196Now != prev196)
+  {
+    prevWarning = warningNow;
+    prev196 = want196Now;
+    lastFirebaseCommandCheck = 0;
+  }
+
+  if (now - lastFirebaseCommandCheck >= FIREBASE_COMMAND_INTERVAL)
+  {
+    checkFirebaseCommand();
   } 
  
   // =================================================== 
@@ -1891,10 +2369,36 @@ void loop()
   // =================================================== 
   // FIREBASE UPLOAD 
   // =================================================== 
-  if (now - lastFirebaseUpload >= FIREBASE_UPLOAD_INTERVAL) 
-  { 
-    lastFirebaseUpload = now; 
-    uploadToFirebase(); 
+      // GPIO5: ON normally, OFF while any warning is active.
+  // Placed before the Firebase upload so the pin changes immediately,
+  // not after the upload finishes.
+  digitalWrite(NORMAL_PIN, anyWarning() ? LOW : HIGH);
+
+  unsigned long uploadInterval =
+  (firebaseServerOnline && firebaseFailCount == 0)
+    ? FIREBASE_UPLOAD_INTERVAL
+    : FIREBASE_RETRY_INTERVAL;
+
+  // Upload immediately when a NEW warning starts
+    static bool prevGasWarn = false;
+  static bool prevAccelWarn = false;
+  static bool prevTempWarn = false;
+  static bool prevHumWarn = false;
+
+  bool uploadNow = (gasWarning && !prevGasWarn) ||
+                   (accelWarning && !prevAccelWarn) ||
+                   (tempWarning && !prevTempWarn) ||
+                   (humWarning && !prevHumWarn);
+
+  prevGasWarn = gasWarning;
+  prevAccelWarn = accelWarning;
+  prevTempWarn = tempWarning;
+  prevHumWarn = humWarning;
+
+  if (uploadNow || now - lastFirebaseUpload >= uploadInterval)
+  {
+    lastFirebaseUpload = now;
+    uploadToFirebase();
   } 
  
   // =================================================== 
