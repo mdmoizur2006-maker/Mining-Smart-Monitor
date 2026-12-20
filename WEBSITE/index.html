@@ -1,1 +1,201 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n="doc.title">Mining Smart Monitor</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body data-state="ok">
 
+<div class="bg-grid"></div>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+    <div class="brand">
+        <a class="back-btn" href="search.html" title="Open mine search" aria-label="Open mine search" data-i18n-title="back.title" data-i18n-aria="back.title">⬅</a>
+        <div class="brand-logo">⛏</div>
+        <div>
+            <h1 data-i18n="brand.name">Mining Smart Monitor</h1>
+            <p data-i18n="brand.sub">AI-Powered Real-Time Mine Safety</p>
+        </div>
+    </div>
+
+    <div class="top-actions">
+        <select id="langSelect" class="lang-select" aria-label="Language" data-i18n-aria="lang.label" title="Language" data-i18n-title="lang.label"></select>
+        <div class="clock" id="clock">--:--:--</div>
+        <button class="icon-btn" id="soundBtn" title="Alarm sound">🔊</button>
+        <button class="icon-btn" id="themeBtn" title="Toggle theme" data-i18n-title="theme.title">🌙</button>
+        <div id="systemStatus" class="pill offline"><span class="dot"></span><span id="systemText" data-i18n="status.connecting">CONNECTING</span></div>
+    </div>
+</header>
+
+<main>
+
+    <a class="location-bar glass" href="https://maps.app.goo.gl/EymFKUfjJj2nhkUx7" target="_blank" rel="noopener noreferrer" title="Open location in Google Maps" data-i18n-title="loc.title">
+        <span class="loc-pin">📍</span>
+        <span class="loc-text">
+            <small data-i18n="loc.small">Mine Location</small>
+            <strong data-i18n="loc.place">Aditya University, Surampalem, Kakinada, AP</strong>
+        </span>
+        <span class="loc-go" data-i18n="loc.go">View on Map ↗</span>
+    </a>
+
+    <section class="hero glass">
+        <div class="hero-icon" id="heroIcon">🛡️</div>
+        <div class="hero-text">
+            <span class="eyebrow" data-i18n="hero.eyebrow">Overall Mine Status</span>
+            <h2 id="heroTitle" data-i18n="title.safe">ALL SYSTEMS SAFE</h2>
+            <div class="ai-line">
+                <span class="ai-badge" data-i18n="ai.badge">🤖 AI Assistant</span>
+                <span id="aiMessage" data-i18n="hero.msg.init">Today status is normal, best for Mining.</span>
+            </div>
+            <ul class="ai-insights" id="aiInsights"></ul>
+        </div>
+        <div class="hero-chips">
+            <div id="gasSafety" class="chip safe" data-i18n="chip.gas.safe">🟢 GAS SAFE</div>
+            <div id="landslideSafety" class="chip safe" data-i18n="chip.slide.safe">🟢 LANDSLIDE SAFE</div>
+        </div>
+    </section>
+
+    <section class="grid-3">
+
+        <article class="glass gauge-card" data-sensor="temp">
+            <div class="card-head"><h3 data-i18n="temp.title">🌡️ Temperature</h3><span class="tag" id="tempTag" data-i18n="tag.normal">NORMAL</span></div>
+            <div class="thermo">
+                <div class="thermo-scale">
+                    <span>60</span><span>45</span><span>30</span><span>15</span><span>0</span>
+                </div>
+                <div class="thermo-body">
+                    <div class="thermo-tube">
+                        <div class="thermo-fill" id="thermoFill"></div>
+                    </div>
+                    <div class="thermo-bulb" id="thermoBulb"></div>
+                </div>
+                <div class="thermo-read">
+                    <strong id="temperature">--</strong><small>°C</small>
+                    <em id="thermoWord">--</em>
+                </div>
+            </div>
+            <div class="mini-stats">
+                <div><span data-i18n="stat.min">MIN</span><b id="tempMin">--</b></div>
+                <div><span data-i18n="stat.avg">AVG</span><b id="tempAvg">--</b></div>
+                <div><span data-i18n="stat.max">MAX</span><b id="tempMax">--</b></div>
+            </div>
+        </article>
+
+        <article class="glass gauge-card" data-sensor="hum">
+            <div class="card-head"><h3 data-i18n="hum.title">💧 Humidity</h3><span class="tag" id="humTag" data-i18n="tag.normal">NORMAL</span></div>
+            <div class="gauge">
+                <svg viewBox="0 0 120 120">
+                    <circle class="g-track" cx="60" cy="60" r="52"/>
+                    <circle class="g-bar" id="humBar" cx="60" cy="60" r="52"/>
+                </svg>
+                <div class="hum-ring" id="humRing">
+                    <div class="hum-ring-arc"></div>
+                    <div class="hum-cap start"></div>
+                    <div class="hum-cap-end-wrap"><div class="hum-cap end"></div></div>
+                </div>
+                <div class="g-center"><strong id="humidity">--</strong><small>%</small></div>
+            </div>
+            <div class="mini-stats">
+                <div><span data-i18n="stat.min">MIN</span><b id="humMin">--</b></div>
+                <div><span data-i18n="stat.avg">AVG</span><b id="humAvg">--</b></div>
+                <div><span data-i18n="stat.max">MAX</span><b id="humMax">--</b></div>
+            </div>
+        </article>
+
+        <article class="glass gauge-card" data-sensor="gas">
+            <div class="card-head"><h3 data-i18n="gas.title">☣️ Toxic Gas</h3><span class="tag" id="gasStatus" data-i18n="tag.waiting">WAITING</span></div>
+            <div class="gauge">
+                <svg viewBox="0 0 120 120">
+                    <circle class="g-track" cx="60" cy="60" r="52"/>
+                    <circle class="g-bar" id="gasBar" cx="60" cy="60" r="52"/>
+                </svg>
+                <div class="hum-ring gas-ring" id="gasRing">
+                    <div class="hum-ring-arc"></div>
+                    <div class="hum-cap start"></div>
+                    <div class="hum-cap-end-wrap"><div class="hum-cap end"></div></div>
+                </div>
+                <div class="g-center"><strong id="gas">--</strong><small data-i18n="gas.unit">ppm / raw</small></div>
+            </div>
+            <div class="mini-stats">
+                <div><span data-i18n="stat.min">MIN</span><b id="gasMin">--</b></div>
+                <div><span data-i18n="stat.avg">AVG</span><b id="gasAvg">--</b></div>
+                <div><span data-i18n="stat.max">MAX</span><b id="gasMax">--</b></div>
+            </div>
+        </article>
+
+    </section>
+
+    <section class="grid-2">
+        <article class="glass chart-card">
+            <div class="card-head"><h3 data-i18n="chart.env">📈 Temperature &amp; Humidity</h3><span class="tag live" data-i18n="tag.live">LIVE</span></div>
+            <div class="chart-wrap"><canvas id="envChart"></canvas></div>
+        </article>
+
+        <article class="glass chart-card">
+            <div class="card-head"><h3 data-i18n="chart.gas">📊 Toxic Gas Trend</h3><span class="tag live" data-i18n="tag.live">LIVE</span></div>
+            <div class="chart-wrap"><canvas id="gasChart"></canvas></div>
+        </article>
+    </section>
+
+    <section class="grid-ground">
+        <article class="glass chart-card">
+            <div class="card-head"><h3 data-i18n="chart.ground">📐 Ground Movement (ADXL345)</h3><span class="tag live" data-i18n="tag.live">LIVE</span></div>
+            <div class="accel-row">
+                <div class="axis x"><span>X</span><strong id="accelX">--</strong><small>g</small></div>
+                <div class="axis y"><span>Y</span><strong id="accelY">--</strong><small>g</small></div>
+                <div class="axis z"><span>Z</span><strong id="accelZ">--</strong><small>g</small></div>
+            </div>
+            <div class="chart-wrap short"><canvas id="accelChart"></canvas></div>
+        </article>
+
+        <article class="glass level-card" data-sensor="ground">
+            <div class="card-head"><h3 data-i18n="tilt.title">🎯 Tilt Indicator</h3></div>
+            <div class="level">
+                <div class="ring r1"></div><div class="ring r2"></div>
+                <div class="cross h"></div><div class="cross v"></div>
+                <div class="bubble" id="bubble"></div>
+            </div>
+            <div id="landslideStatus" class="ground-status safe" data-i18n="ground.safe">🟢 GROUND STABLE</div>
+        </article>
+    </section>
+
+    <section class="glass log-card">
+        <div class="card-head"><h3 data-i18n="log.title">🧾 Event Log</h3><button class="ghost-btn" id="clearLog" data-i18n="log.clear">Clear</button></div>
+        <ul id="eventLog"><li class="muted" data-i18n="log.none">No events yet.</li></ul>
+    </section>
+
+    <section class="last-update">
+        <span data-i18n="last.label">Last Update:</span> <span id="lastUpdate" data-i18n="last.waiting">Waiting...</span>
+    </section>
+
+</main>
+
+<div class="advisor" id="advisor" hidden>
+    <div class="advisor-backdrop" data-close></div>
+    <div class="advisor-sheet glass" role="dialog" aria-modal="true" aria-labelledby="advTitle">
+        <button class="advisor-close" id="advClose" data-close aria-label="Close" data-i18n-aria="adv.close">✕</button>
+        <div class="adv-head">
+            <div class="adv-icon" id="advIcon">🤖</div>
+            <div class="adv-title">
+                <small data-i18n="adv.badge">🤖 AI Advisor</small>
+                <h3 id="advTitle">--</h3>
+            </div>
+            <span class="tag" id="advLevel">--</span>
+        </div>
+        <p class="adv-headline" id="advHeadline"></p>
+        <div class="adv-facts" id="advFacts"></div>
+        <h4 class="adv-sub" data-i18n="adv.todo">What I'd do</h4>
+        <ul class="adv-todo" id="advTodo"></ul>
+        <p class="adv-foot" data-i18n="adv.foot">Updates live as readings change. This is general guidance — your site safety rules always come first.</p>
+    </div>
+</div>
+
+<footer data-i18n="footer">Mining Smart Monitor powered by TEAM LEADER</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

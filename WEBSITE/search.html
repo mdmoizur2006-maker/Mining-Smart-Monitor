@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n="doc.search.title">Mine Search — Mining Smart Monitor</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body class="search-body" data-state="ok">
+
+<div class="bg-grid"></div>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+    <div class="brand">
+        <div class="brand-logo">⛏</div>
+        <div>
+            <h1 data-i18n="brand.name">Mining Smart Monitor</h1>
+            <p data-i18n="brand.sub.search">Mine Search</p>
+        </div>
+    </div>
+    <div class="top-actions">
+        <select id="langSelect" class="lang-select" aria-label="Language" data-i18n-aria="lang.label" title="Language" data-i18n-title="lang.label"></select>
+    </div>
+</header>
+
+<main class="search-page">
+
+    <section class="glass search-card">
+        <span class="eyebrow" data-i18n="s.eyebrow">Find a mine</span>
+        <h2 data-i18n="s.h">Search your mine</h2>
+        <p class="search-sub" data-i18n="s.sub">Start typing the mine ID or name — registered mines show up instantly.</p>
+
+        <form id="searchForm" class="search-bar" autocomplete="off">
+            <span class="search-icon">🔍</span>
+            <input id="searchInput" type="search" placeholder="Start typing mine ID or name…" aria-label="Mine ID or name" data-i18n-placeholder="s.placeholder" data-i18n-aria="s.aria" autofocus>
+            <button type="submit" data-i18n="s.button">Search</button>
+        </form>
+
+        <a id="deviceBtn" class="device-btn" href="index.html" hidden>XYZ-123</a>
+
+        <div id="result" class="result" hidden></div>
+    </section>
+
+</main>
+
+<footer data-i18n="footer">Mining Smart Monitor powered by TEAM LEADER</footer>
+
+<script type="module" src="search.js"></script>
+</body>
+</html>
